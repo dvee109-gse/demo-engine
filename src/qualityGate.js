@@ -22,7 +22,9 @@ const PARKING_MARKETPLACE_TERMS = [
 
 const REGISTRAR_BRAND_NAMES = ["expireddomains", "godaddy", "afternic", "sedo", "dan.com", "hugedomains"];
 
-export function assessScrapeQuality(scrape) {
+/** llmExtraction (optional) is extractWithLLM()'s result — services/FAQs it
+ * found in prose count as real content, same as DOM-extracted ones. */
+export function assessScrapeQuality(scrape, llmExtraction = null) {
   const reasons = [];
 
   // Confirmed live (2026-08-15): Playwright doesn't throw on HTTP error
@@ -48,7 +50,9 @@ export function assessScrapeQuality(scrape) {
     reasons.push(`Extracted "business name" is a domain registrar/marketplace brand ("${scrape.businessName}"), not a real business.`);
   }
 
-  if (!scrape.services.length && !scrape.phone && !scrape.faqPairs.length) {
+  const llmServices = llmExtraction?.services?.length || 0;
+  const llmFaqs = llmExtraction?.faqPairs?.length || 0;
+  if (!scrape.services.length && !scrape.phone && !scrape.faqPairs.length && !llmServices && !llmFaqs) {
     reasons.push("No services, phone, or FAQ content found at all — site may be down, parked, or under construction.");
   }
 

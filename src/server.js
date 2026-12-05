@@ -219,7 +219,7 @@ function enqueue(label, job) {
 
 const defaultNotifier = { ready: notifyDemoReady, needsReview: notifyNeedsReview };
 
-async function runPipeline({ contactId, businessName, websiteUrl, email, phone }, notifier = defaultNotifier) {
+async function runPipeline({ contactId, businessName, websiteUrl, email, phone, preferGivenName = false }, notifier = defaultNotifier) {
   const { ready: notifyDemoReady, needsReview: notifyNeedsReview } = notifier;
   console.log(`[pipeline] ${contactId}: scraping ${websiteUrl}`);
   let scrape;
@@ -241,18 +241,30 @@ async function runPipeline({ contactId, businessName, websiteUrl, email, phone }
     });
     return;
   }
-  scrape.businessName = scrape.businessName || businessName || "your business";
+  // Applicants type their business name on the form, which beats whatever
+  // the scraper guessed from the page title/headline (confirmed live
+  // 2026-12-05: voxaiworks.com scraped as "AI-Powered Voice Receptionists for
+  // Local Businesses").
+  scrape.businessName = (preferGivenName && businessName) || scrape.businessName || businessName || "your business";
+  // The quality gate must judge the SITE, so it sees only the site's own
+  // phone — the CRM/form phone filled in below would otherwise let a dead or
+  // empty site pass the "no content at all" check.
+  const sitePhone = scrape.phone;
   scrape.phone = scrape.phone || phone || "";
 
-  const quality = assessScrapeQuality(scrape);
+  // LLM extraction runs BEFORE the gate: plenty of real small-business sites
+  // (GHL/Wix/Squarespace) describe their services in prose, not as a list the
+  // DOM heuristics can see. Confirmed live 2026-12-05: voxaiworks.com failed
+  // the old DOM-only gate, while the LLM pulled 5 services and 8 FAQs from it.
+  console.log(`[pipeline] ${contactId}: LLM extraction pass`);
+  const llmExtraction = await extractWithLLM(scrape);
+
+  const quality = assessScrapeQuality({ ...scrape, phone: sitePhone }, llmExtraction);
   if (!quality.ok) {
     console.warn(`[pipeline] ${contactId}: quality gate failed — ${quality.reasons.join(" ")}`);
     await notifyNeedsReview({ contactId, businessName: scrape.businessName, reasons: quality.reasons, email });
     return;
   }
-
-  console.log(`[pipeline] ${contactId}: LLM extraction pass`);
-  const llmExtraction = await extractWithLLM(scrape);
 
   const content = buildKnowledgeContent(scrape, llmExtraction);
 
@@ -354,6 +366,8 @@ app.post("/applicant", (req, res) => {
     businessName: String(body.business_name || body.company_name || "").trim(),
     website: body.website || "",
   };
+  const present = Object.entries(applicant).filter(([, v]) => v).map(([k]) => k);
+  console.log(`[applicant] received fields: ${present.join(", ")} (customData keys: ${Object.keys(req.body?.customData || {}).join(", ")})`);
   if (!applicant.email && !applicant.phone) {
     return res.status(400).json({ error: "email or phone is required" });
   }
@@ -389,7 +403,7 @@ async function runApplicant(applicant) {
     }
 
     const result = await runPipeline(
-      { contactId, businessName, websiteUrl: site.url, email, phone },
+      { contactId, businessName, websiteUrl: site.url, email, phone, preferGivenName: true },
       {
         ready: ({ demoLink }) => notifyVox({ ...base, status: "ready", demo_link: demoLink, reasons: "" }),
         needsReview: ({ reasons }) => reportNeedsReview(reasons),
