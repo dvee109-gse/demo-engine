@@ -1,11 +1,11 @@
 import express from "express";
-import { randomInt } from "node:crypto";
+import { randomInt, timingSafeEqual } from "node:crypto";
 import { config } from "./config.js";
 import { scrapeSite } from "./scraper.js";
 import { buildKnowledgeContent } from "./contentBuilder.js";
 import { extractWithLLM } from "./llmExtractor.js";
 import { primeKnowledgeBase, primeAgent, primeVoiceAgent, notifyDemoReady, notifyNeedsReview } from "./ghlClient.js";
-import { getContact, updateContactCustomField, findContactByShortCode } from "./ghlAdmin.js";
+import { getContact, updateContactCustomField, findContactByShortCode, upsertContact } from "./ghlAdmin.js";
 import { renderDemoPage, getDemoUrl } from "./demoPageBuilder.js";
 import { markPrimed, getPrimed } from "./store.js";
 import { assessScrapeQuality } from "./qualityGate.js";
@@ -154,6 +154,22 @@ async function assignShortCode(contactId) {
   throw new Error("Could not generate a unique short code after 5 attempts");
 }
 
+/** GHL's contact search lags behind writes — confirmed live (2026-12-02): a
+ * freshly saved short code 404'd on /d/:code for ~25s before resolving. A
+ * prospect tapping a texted link that fast would see "Demo not found", so the
+ * link isn't reported as ready until search actually finds it. Gives up
+ * after ~2 minutes and sends it anyway (it will resolve shortly after). */
+async function waitUntilShortCodeSearchable(code, contactId, { timeoutMs = 120000, intervalMs = 5000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const found = await findContactByShortCode(code).catch(() => null);
+    if (found?.id === contactId) return true;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  console.warn(`[pipeline] ${contactId}: short code ${code} still not searchable after ${timeoutMs / 1000}s — sending link anyway`);
+  return false;
+}
+
 /** Reprimes the shared Knowledge Base + Conversation AI + Voice AI agent with
  * one prospect's content. Called both right after the scrape pipeline
  * completes and again on every /demos/:contactId view — see that route for why. */
@@ -183,12 +199,28 @@ app.post("/demo", async (req, res) => {
   // let notifyDemoReady() carry the result back into GHL when it's done.
   res.status(202).json({ accepted: true });
 
-  runPipeline({ contactId, businessName, websiteUrl, email, phone }).catch((err) => {
-    console.error(`[server] pipeline failed for contact ${contactId}:`, err);
-  });
+  enqueue(`demo ${contactId}`, () => runPipeline({ contactId, businessName, websiteUrl, email, phone }));
 });
 
-async function runPipeline({ contactId, businessName, websiteUrl, email, phone }) {
+// One shared bot means only one pipeline may prime it at a time — two runs
+// interleaving would leave the bot primed with a mix of two businesses. Every
+// pipeline run goes through this single-file queue. In-memory, so a restart
+// drops anything still waiting (GHL won't resend; check Render logs).
+let queueTail = Promise.resolve();
+let queueLength = 0;
+function enqueue(label, job) {
+  queueLength++;
+  if (queueLength > 1) console.log(`[queue] ${label} waiting — ${queueLength - 1} ahead of it`);
+  queueTail = queueTail
+    .then(job)
+    .catch((err) => console.error(`[queue] ${label} failed:`, err))
+    .finally(() => queueLength--);
+}
+
+const defaultNotifier = { ready: notifyDemoReady, needsReview: notifyNeedsReview };
+
+async function runPipeline({ contactId, businessName, websiteUrl, email, phone }, notifier = defaultNotifier) {
+  const { ready: notifyDemoReady, needsReview: notifyNeedsReview } = notifier;
   console.log(`[pipeline] ${contactId}: scraping ${websiteUrl}`);
   let scrape;
   try {
@@ -233,11 +265,145 @@ async function runPipeline({ contactId, businessName, websiteUrl, email, phone }
   await saveDemoPageData(contactId, content);
   const shortCode = await assignShortCode(contactId);
   const demoLink = getDemoUrl(shortCode);
+  await waitUntilShortCodeSearchable(shortCode, contactId);
 
   console.log(`[pipeline] ${contactId}: notifying GHL — ${demoLink}`);
   await notifyDemoReady({ contactId, demoLink, businessName: content.variables.businessName, email });
 
   console.log(`[pipeline] ${contactId}: done`);
+  return { status: "ready", demoLink };
+}
+
+// ---------------------------------------------------------------------------
+// Beta applicant bridge.
+//
+// The Apply form lives in the Vox Ai Works sub-account, but the demo bot, its
+// custom fields and its short links all live in Demo Studio (GHL_PIT_TOKEN is
+// scoped to Demo Studio only). So the "Beta Applicant Intake" workflow in Vox
+// Ai Works POSTs the applicant here; we copy them into Demo Studio, run the
+// normal pipeline there, and report the result back to Vox Ai Works through
+// an Inbound Webhook (VOX_APPLICANT_CALLBACK_URL), matched on email/phone.
+// Demo Studio's own "demo ready" workflow is NOT fired for applicants, so
+// they never get a second, differently branded message from Demo Studio.
+// ---------------------------------------------------------------------------
+
+/** Turns whatever the applicant typed in "Website or Instagram" into either a
+ * scrapeable URL or a reason we can't build the demo automatically. */
+export function classifyWebsite(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return { kind: "none", reason: "No website was given on the application." };
+  const lower = value.toLowerCase();
+  const social = ["instagram.com", "instagr.am", "facebook.com", "fb.com", "tiktok.com", "linktr.ee", "yelp.com", "google.com/maps", "maps.app.goo.gl", "g.page"];
+  const hit = social.find((d) => lower.includes(d));
+  if (hit || lower.startsWith("@")) {
+    return { kind: "social", reason: `Applicant gave a social/listing page (${value}) instead of a website. Build this demo by hand.` };
+  }
+  const withScheme = /^https?:\/\//i.test(value) ? value : `https://${value.replace(/^\/+/, "")}`;
+  try {
+    const url = new URL(withScheme);
+    if (!url.hostname.includes(".") || /\s/.test(value)) throw new Error("no domain");
+    return { kind: "website", url: url.toString() };
+  } catch {
+    return { kind: "none", reason: `"${value}" doesn't look like a website address.` };
+  }
+}
+
+function secretMatches(given) {
+  const expected = config.inboundWebhookSecret;
+  if (!expected || !given) return false;
+  const a = Buffer.from(String(given));
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+async function notifyVox(payload) {
+  if (!config.voxApplicantCallbackUrl) {
+    console.warn(`[applicant] VOX_APPLICANT_CALLBACK_URL not set — result not sent back:`, payload);
+    return;
+  }
+  const res = await fetch(config.voxApplicantCallbackUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(`Callback to Vox Ai Works failed: ${res.status} ${await res.text().catch(() => "")}`);
+  }
+}
+
+app.post("/applicant", (req, res) => {
+  // Fails closed: this endpoint triggers a scrape + LLM call and reprimes the
+  // shared demo bot, so it must not be callable by anyone who finds the URL.
+  if (!config.inboundWebhookSecret) {
+    console.error("[applicant] INBOUND_WEBHOOK_SECRET is not set — refusing all applicant webhooks");
+    return res.status(503).json({ error: "not configured" });
+  }
+  const body = { ...(req.body || {}), ...(req.body?.customData || {}) };
+  if (!secretMatches(req.get("x-vox-secret") || body.secret)) {
+    return res.status(401).json({ error: "bad secret" });
+  }
+
+  const fullName = String(body.name || body.full_name || "").trim();
+  const [firstFromFull, ...restFromFull] = fullName.split(/\s+/);
+  const applicant = {
+    voxContactId: body.vox_contact_id || body.contact_id || "",
+    firstName: body.first_name || firstFromFull || "",
+    lastName: body.last_name || restFromFull.join(" ") || "",
+    email: String(body.email || "").trim(),
+    phone: String(body.phone || "").trim(),
+    businessName: String(body.business_name || body.company_name || "").trim(),
+    website: body.website || "",
+  };
+  if (!applicant.email && !applicant.phone) {
+    return res.status(400).json({ error: "email or phone is required" });
+  }
+
+  res.status(202).json({ accepted: true });
+  enqueue(`applicant ${applicant.email || applicant.phone}`, () => runApplicant(applicant));
+});
+
+async function runApplicant(applicant) {
+  const { email, phone, businessName, voxContactId } = applicant;
+  const base = { email, phone, business_name: businessName, vox_contact_id: voxContactId };
+  const site = classifyWebsite(applicant.website);
+  const reportNeedsReview = (reasons) =>
+    notifyVox({ ...base, status: "needs_review", demo_link: "", reasons: reasons.join(" ") });
+
+  try {
+    const contact = await upsertContact({
+      firstName: applicant.firstName,
+      lastName: applicant.lastName,
+      email,
+      phone,
+      businessName,
+      websiteUrl: site.url || String(applicant.website || ""),
+      tags: ["beta-applicant"],
+    });
+    const contactId = contact?.id;
+    if (!contactId) throw new Error("Demo Studio upsert returned no contact id");
+    console.log(`[applicant] ${email || phone}: Demo Studio contact ${contactId} (${site.kind})`);
+
+    if (site.kind !== "website") {
+      await reportNeedsReview([site.reason]);
+      return;
+    }
+
+    const result = await runPipeline(
+      { contactId, businessName, websiteUrl: site.url, email, phone },
+      {
+        ready: ({ demoLink }) => notifyVox({ ...base, status: "ready", demo_link: demoLink, reasons: "" }),
+        needsReview: ({ reasons }) => reportNeedsReview(reasons),
+      }
+    );
+    console.log(`[applicant] ${email || phone}: ${result?.status || "needs_review"}`);
+  } catch (err) {
+    // Anything unexpected (GHL API error, LLM failure) still reaches Danny as
+    // "needs review" instead of the applicant silently never getting a demo.
+    console.error(`[applicant] ${email || phone}: failed —`, err);
+    await reportNeedsReview([`Demo engine error: ${err.message}`]).catch((e) =>
+      console.error(`[applicant] could not report failure back to Vox Ai Works:`, e.message)
+    );
+  }
 }
 
 // Hit by the demo page's tracking beacon on first real interaction (blueprint §3.5).

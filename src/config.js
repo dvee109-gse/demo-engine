@@ -43,6 +43,14 @@ export const config = {
 
   inboundWebhookSecret: process.env.INBOUND_WEBHOOK_SECRET || "",
 
+  // Beta applicant bridge (POST /applicant in server.js). The Apply form lives
+  // in the Vox Ai Works sub-account; the demo bot lives in Demo Studio. This is
+  // the Inbound Webhook URL of the Vox Ai Works workflow that receives the
+  // result (demo link, or "needs review") and writes it onto the applicant.
+  // Going back through an Inbound Webhook means no second API token is needed
+  // for the Vox Ai Works sub-account.
+  voxApplicantCallbackUrl: process.env.VOX_APPLICANT_CALLBACK_URL || "",
+
   // Optional: LLM extraction pass (src/llmExtractor.js) enriches services/FAQ
   // content for sites that don't structure it in scrapeable markup. Falls
   // back to DOM-only extraction if unset — see llmExtractor.js.

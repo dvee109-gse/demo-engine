@@ -89,6 +89,37 @@ export async function createContact({ firstName, lastName, email, phone, busines
   });
 }
 
+/** POST /contacts/upsert — creates the contact, or updates the existing one
+ * matched by email/phone (per the location's duplicate-contact settings).
+ * Used by the /applicant bridge (server.js) so a beta applicant who applies
+ * twice, or who was already demoed once, doesn't get a duplicate contact in
+ * Demo Studio. Returns the contact object ({ id, ... }). */
+export async function upsertContact({ firstName, lastName, email, phone, businessName, websiteUrl, tags = [] }) {
+  const customFields = [];
+  if (config.ghl.fieldIds.websiteUrl && websiteUrl) {
+    customFields.push({ id: config.ghl.fieldIds.websiteUrl, value: websiteUrl });
+  }
+  if (config.ghl.fieldIds.businessName && businessName) {
+    customFields.push({ id: config.ghl.fieldIds.businessName, value: businessName });
+  }
+  const result = await ghlAdminRequest("/contacts/upsert", {
+    method: "POST",
+    body: {
+      locationId: config.ghl.locationId,
+      firstName: firstName || undefined,
+      lastName: lastName || undefined,
+      email: email || undefined,
+      phone: phone || undefined,
+      companyName: businessName || undefined,
+      website: websiteUrl || undefined,
+      tags,
+      source: "Vox AI Works beta application",
+      customFields,
+    },
+  });
+  return result?.contact || result;
+}
+
 export async function getContact(contactId) {
   return ghlAdminRequest(`/contacts/${contactId}`);
 }
