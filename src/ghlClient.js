@@ -152,6 +152,23 @@ export async function primeAgent({ businessName, heroText }) {
   });
 }
 
+/** The demo call's greeting. 2026-12-05: replaced the old intake question
+ * ("what's something about your business you'd want a caller to know?") with
+ * a first-name ask; the knowledge base already holds the prospect's real site
+ * content, and the intake question confused callers in live testing. Opens
+ * with a throwaway "Hey there!" because the first second of audio can get
+ * clipped while a web call connects (callers said "say again" right after the
+ * greeting in both 2026-12-05 test calls).
+ *
+ * GHL caps welcomeMessage at 190 chars (confirmed live, 2026-08-16). If a long
+ * business name would push it over, drop the name rather than truncating
+ * mid-question. */
+export function voiceWelcomeMessage(businessName) {
+  const withName = `Hey there! Welcome to the AI receptionist demo for ${businessName}. I'll be playing your front desk. First, what's your first name?`;
+  if (businessName && withName.length <= 190) return withName;
+  return "Hey there! Welcome to your AI receptionist demo. I'll be playing your front desk. First, what's your first name?";
+}
+
 /** Updates the shared Voice AI agent's business-context variables (mirrors primeAgent()
  * for the chat bot — the two are separate GHL agent objects, so both need repriming).
  * Confirmed live (2026-08-15): PATCH /voice-ai/agents/{id}?locationId=... is a real
@@ -160,9 +177,8 @@ export async function primeAgent({ businessName, heroText }) {
  * usually means those scopes are missing. Voice AI agent already has the shared
  * knowledge base attached via the GHL UI, so this only needs to touch the greeting.
  *
- * The welcome message doubles as the intake question — the agentPrompt (set once,
- * business-agnostic, see scripts/setupVoiceAgentPrompt.js) tells the agent to use
- * the caller's answer to it, then transition into roleplaying as the business. */
+ * The welcome message asks for the owner's first name; the agentPrompt (set once,
+ * business-agnostic, see scripts/setupVoiceAgentPrompt.js) takes it from there. */
 export async function primeVoiceAgent({ businessName }) {
   if (!config.ghl.voiceAgentId) {
     console.warn("[ghlClient] GHL_VOICE_AGENT_ID not set — skipping Voice AI repriming.");
@@ -180,9 +196,7 @@ export async function primeVoiceAgent({ businessName }) {
     },
     body: JSON.stringify({
       businessName,
-      // GHL caps welcomeMessage at 190 chars (confirmed live, 2026-08-16) —
-      // truncate defensively since real prospect business names vary in length.
-      welcomeMessage: `Hi, thanks for calling ${businessName}! Quick one before we start — what's something about your business you'd want a caller to know?`.slice(0, 190),
+      welcomeMessage: voiceWelcomeMessage(businessName),
     }),
   });
   if (!res.ok) {
