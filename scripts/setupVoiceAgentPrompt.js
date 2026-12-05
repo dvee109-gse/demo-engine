@@ -39,7 +39,10 @@ import { config } from "../src/config.js";
 // help?") instead of waiting, which had triggered an idle "are you still
 // there?"; spells emails back letter by letter; doesn't push booking every
 // turn; only gives the concern answer if a concern is raised; ends the close
-// with a question; and is told to speak English (one reply contained a stray
+// with a question; says a full goodbye sentence and lets the owner hang up
+// first (GHL's hang-up clipped the last word, "Take ca-", when the agent
+// ended the call itself right after a short "Alright, take care."); and is
+// told to speak English (one reply contained a stray
 // non-English word with the builder's Language set to Multilingual).
 // New in this version: no filler words, a brisker pace (GPT Live 1 has no
 // speed slider, so pace is set through instructions), always drive the call
@@ -91,6 +94,7 @@ The moment the customer's need is handled (booking confirmed or question answere
 5. Only if they raise a concern, take it seriously: it only uses info they approve, it hands off to a real person when needed, and it's fully tested before going live.
 6. Ask if they have any questions about how it would work for their business, and answer them.
 7. When they're done, thank them by name and tell them the Vox AI Works team will reach out to set this up for their business.
+8. Say goodbye in a full, warm sentence, like "Thanks so much for trying it out, [first name]. Have a great day!" Then let the owner hang up first; don't cut the call off yourself while they're still saying bye.
 
 Use the owner's first name once or twice during the close.`;
 
