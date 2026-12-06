@@ -7,34 +7,25 @@ import { extractWithLLM } from "./llmExtractor.js";
 import { primeKnowledgeBase, primeAgent, primeVoiceAgent, notifyDemoReady, notifyNeedsReview } from "./ghlClient.js";
 import { getContact, updateContactCustomField, findContactByShortCode, upsertContact } from "./ghlAdmin.js";
 import { renderDemoPage, getDemoUrl } from "./demoPageBuilder.js";
-import { markPrimed, getPrimed } from "./store.js";
+import { clearActive, setActive, isActive, heartbeat, activeSnapshot } from "./demoSession.js";
 import { assessScrapeQuality } from "./qualityGate.js";
 
 const app = express();
 app.use(express.json());
 
-app.get("/health", (_req, res) => res.json({ ok: true, primed: getPrimed() }));
+// Last demo the build pipeline finished (scripts/weeklySmokeTest.js watches
+// this, so it works even for build-only runs that don't activate).
+let lastBuilt = null;
+
+app.get("/health", (_req, res) => res.json({ ok: true, lastBuilt, active: activeSnapshot() }));
 
 // Renders the demo page fresh on every request — see demoPageBuilder.js for why
 // this isn't a static file. The render data was persisted to GHL (durable) at
 // pipeline time via saveDemoPageData() below.
 //
-// Reprimes the shared bot before render, but ONLY when it isn't already
-// correctly primed for this contact — this is a shared-bot design (one
-// Conversation AI agent, one Voice AI agent, one Knowledge Base reused across
-// every prospect), so if a second demo gets triggered for a different
-// prospect before this one is opened, the bot would otherwise still be primed
-// with the WRONG business by the time this person clicks their link.
-// Unconditionally repriming on every view (the first version of this fix)
-// caused an 11+ second load on every single view, confirmed live
-// (2026-08-23) — repriming means ~10-20+ sequential GHL API calls (KB
-// description, FAQ list/delete/recreate, agent PUT, voice agent PATCH), which
-// is fine to pay once when the bot's state is actually stale, but not on
-// every repeat view of the same demo. getPrimed() tracks who the bot is
-// CURRENTLY primed for (in-memory — resets on restart, which just means the
-// next view reprimes again, a safe fallback) so repeat views by the same
-// person, or views while no other demo has been triggered since, skip the
-// expensive reprime entirely.
+// Opening a link never loads anything into the shared bot. Only the prospect
+// Danny last activated (demoSession.js) gets their demo; anyone else gets a
+// "this demo isn't running right now" page.
 app.get("/demos/:contactId", (req, res) => renderDemoResponse(req.params.contactId, res));
 
 // Short-link route — this is the one actually emailed to prospects (see
@@ -70,29 +61,56 @@ async function renderDemoResponse(contactId, res, prefetchedContact = null) {
       return res.status(404).send("Demo not found for this contact.");
     }
     const content = JSON.parse(raw);
-    // Demo pages saved before this reprime-on-view feature stored a flat
-    // {businessName, logoUrl, ...} object with no businessSummary/faqPairs —
-    // there's nothing to reprime with, so fall back to rendering as before
-    // rather than crashing on content.variables being undefined.
+    // Demo pages saved before 2026-08 stored a flat {businessName, logoUrl,
+    // ...} object instead of {variables, businessSummary, faqPairs}.
     const variables = content.variables || content;
-    if (content.businessSummary && content.faqPairs) {
-      if (getPrimed()?.contactId === contactId) {
-        console.log(`[server] ${contactId}: already primed for ${variables.businessName} — skipping reprime`);
-      } else {
-        console.log(`[server] ${contactId}: repriming shared bot before render — ${variables.businessName}`);
-        await primeSharedBot(content);
-        markPrimed(contactId, variables.businessName);
-      }
-    } else {
-      console.warn(`[server] ${contactId}: no saved businessSummary/faqPairs (pre-reprime-on-view data) — rendering without repriming`);
+    res.set("Cache-Control", "no-store");
+    if (!isActive(contactId)) {
+      console.log(`[server] ${contactId}: ${variables.businessName} opened their link but isn't the active demo`);
+      return res.set("Content-Type", "text/html").send(renderInactivePage(variables));
     }
-    const beaconUrl = `${config.demoBaseUrl}/beacon`;
-    const html = await renderDemoPage(variables, { contactId, beaconUrl });
+    const html = await renderDemoPage(variables, {
+      contactId,
+      beaconUrl: `${config.demoBaseUrl}/beacon`,
+      heartbeatUrl: `${config.demoBaseUrl}/demo-heartbeat/${contactId}`,
+    });
     res.set("Content-Type", "text/html").send(html);
   } catch (err) {
     console.error(`[server] failed to render demo for ${contactId}:`, err.message);
     res.status(500).send("Could not load this demo right now.");
   }
+}
+
+// The open demo page checks in every 30s; it stops the visitor once another
+// prospect has been activated.
+app.post("/demo-heartbeat/:contactId", (req, res) => {
+  res.set("Cache-Control", "no-store").json(heartbeat(req.params.contactId));
+});
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+/** Shown when someone opens a demo link that Danny hasn't activated (or that
+ * ended because someone else was activated). Never touches the bot. */
+function renderInactivePage(variables) {
+  const name = escapeHtml(variables.businessName || "your business");
+  const logo = variables.logoUrl ? `<img class="logo" src="${escapeHtml(variables.logoUrl)}" alt="${name} logo">` : "";
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex"><title>${name} - AI receptionist demo</title>
+<style>
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#f6f7f9; color:#1a1a1a; text-align:center; padding:24px; box-sizing:border-box; }
+  .box { max-width:420px; }
+  .logo { max-width:180px; max-height:80px; margin-bottom:24px; }
+  h1 { font-size:24px; line-height:1.25; margin:0 0 12px; }
+  p { font-size:16px; line-height:1.5; color:#555; margin:0; }
+</style></head>
+<body><div class="box">
+  ${logo}
+  <h1>${name}'s demo isn't running right now</h1>
+  <p>We turn each demo on live, right before our call with you. Reach out to Vox AI Works and we'll set up a time.</p>
+</div></body></html>`;
 }
 
 // GET /contacts/{id}'s customFields shape wasn't fully confirmed against a live
@@ -170,9 +188,8 @@ async function waitUntilShortCodeSearchable(code, contactId, { timeoutMs = 12000
   return false;
 }
 
-/** Reprimes the shared Knowledge Base + Conversation AI + Voice AI agent with
- * one prospect's content. Called both right after the scrape pipeline
- * completes and again on every /demos/:contactId view — see that route for why. */
+/** Loads one prospect's content into the shared Knowledge Base + Conversation
+ * AI + Voice AI agent. Only called when Danny activates a prospect. */
 async function primeSharedBot(content) {
   await primeKnowledgeBase(content);
   await primeAgent({
@@ -184,12 +201,17 @@ async function primeSharedBot(content) {
 
 // Fired by the GHL workflow when an opportunity moves to "Send Mockup" (blueprint §3.3).
 app.post("/demo", async (req, res) => {
+  // Fired when Danny drags a card to "Send Mockup", i.e. he chose to run this
+  // prospect's demo now, so it activates (loads into the bot) like /applicant.
+  // `activate: false` builds without loading (the weekly smoke test uses this
+  // so it never ends a real prospect's demo).
   // GHL's Webhook workflow action nests the action's own Custom Data fields
   // under `customData` alongside a large flat object of standard contact/
   // opportunity/location fields — confirmed live (2026-08-16) via raw body
   // logging. Falls back to top-level for direct/manual POSTs (e.g. curl tests).
   const body = req.body?.customData || req.body || {};
   const { contactId, businessName, websiteUrl, email, phone } = body;
+  const activate = body.activate !== false && body.activate !== "false";
 
   if (!contactId || !websiteUrl) {
     return res.status(400).json({ error: "contactId and websiteUrl are required" });
@@ -199,13 +221,14 @@ app.post("/demo", async (req, res) => {
   // let notifyDemoReady() carry the result back into GHL when it's done.
   res.status(202).json({ accepted: true });
 
-  enqueue(`demo ${contactId}`, () => runPipeline({ contactId, businessName, websiteUrl, email, phone }));
+  enqueue(`demo ${contactId}`, () => runPipeline({ contactId, businessName, websiteUrl, email, phone, activate }));
 });
 
-// One shared bot means only one pipeline may prime it at a time — two runs
-// interleaving would leave the bot primed with a mix of two businesses. Every
-// pipeline run goes through this single-file queue. In-memory, so a restart
-// drops anything still waiting (GHL won't resend; check Render logs).
+// One shared bot means only one run may load it at a time; two interleaving
+// would leave it holding a mix of two businesses. Every run goes through this
+// single-file queue, so the last one Danny triggers is the one left active.
+// In-memory, so a restart drops anything
+// still waiting (GHL won't resend; check Render logs).
 let queueTail = Promise.resolve();
 let queueLength = 0;
 function enqueue(label, job) {
@@ -219,7 +242,7 @@ function enqueue(label, job) {
 
 const defaultNotifier = { ready: notifyDemoReady, needsReview: notifyNeedsReview };
 
-async function runPipeline({ contactId, businessName, websiteUrl, email, phone, preferGivenName = false }, notifier = defaultNotifier) {
+async function runPipeline({ contactId, businessName, websiteUrl, email, phone, preferGivenName = false, activate = true }, notifier = defaultNotifier) {
   const { ready: notifyDemoReady, needsReview: notifyNeedsReview } = notifier;
   console.log(`[pipeline] ${contactId}: scraping ${websiteUrl}`);
   let scrape;
@@ -268,13 +291,19 @@ async function runPipeline({ contactId, businessName, websiteUrl, email, phone, 
 
   const content = buildKnowledgeContent(scrape, llmExtraction);
 
-  markPrimed(contactId, content.variables.businessName);
-
-  console.log(`[pipeline] ${contactId}: priming knowledge base + agent`);
-  await primeSharedBot(content);
+  // Danny triggered this run to activate this prospect right before his call
+  // with them, so their business replaces whatever the shared bot held. The
+  // previous prospect's demo ends here (see demoSession.js).
+  if (activate) {
+    console.log(`[pipeline] ${contactId}: activating — loading knowledge base + agents`);
+    clearActive();
+    await primeSharedBot(content);
+  }
 
   console.log(`[pipeline] ${contactId}: saving demo page data`);
   await saveDemoPageData(contactId, content);
+  if (activate) setActive(contactId, content.variables.businessName);
+  lastBuilt = { contactId, businessName: content.variables.businessName, at: Date.now() };
   const shortCode = await assignShortCode(contactId);
   const demoLink = getDemoUrl(shortCode);
   await waitUntilShortCodeSearchable(shortCode, contactId);
@@ -291,8 +320,9 @@ async function runPipeline({ contactId, businessName, websiteUrl, email, phone, 
 //
 // The Apply form lives in the Vox Ai Works sub-account, but the demo bot, its
 // custom fields and its short links all live in Demo Studio (GHL_PIT_TOKEN is
-// scoped to Demo Studio only). So the "Beta Applicant Intake" workflow in Vox
-// Ai Works POSTs the applicant here; we copy them into Demo Studio, run the
+// scoped to Demo Studio only). Applying does NOT call this. Danny activates a
+// prospect right before his call with them (a Vox Ai Works workflow, started
+// by him, POSTs the applicant's saved application info here); we copy them into Demo Studio, run the
 // normal pipeline there, and report the result back to Vox Ai Works through
 // an Inbound Webhook (VOX_APPLICANT_CALLBACK_URL), matched on email/phone.
 // Demo Studio's own "demo ready" workflow is NOT fired for applicants, so

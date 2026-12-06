@@ -25,7 +25,7 @@ function render(template, data) {
 // see server.js's GET /demos/:contactId route, which calls renderDemoPage().
 
 /** Pure template render — no I/O. Returns the HTML string for one contact's demo page. */
-export async function renderDemoPage(variables, { contactId, beaconUrl }) {
+export async function renderDemoPage(variables, { contactId, beaconUrl, heartbeatUrl }) {
   const template = await readFile(TEMPLATE_PATH, "utf8");
   return render(template, {
     businessName: variables.businessName,
@@ -35,6 +35,7 @@ export async function renderDemoPage(variables, { contactId, beaconUrl }) {
     chatWidgetEmbed: config.ghl.chatWidgetEmbed,
     voiceWidgetEmbed: config.ghl.voiceWidgetEmbed,
     beaconUrl: beaconUrl || "",
+    heartbeatUrl: heartbeatUrl || "",
     contactId,
   });
 }

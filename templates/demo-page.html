@@ -151,6 +151,10 @@
      than fighting this further; see if GHL's own Widget Dimension setting
      (Sites > Chat Widgets > Style) can shrink it correctly instead, since
      that's computed by GHL's own JS rather than fought from outside. */
+  .session-paused { position: fixed; inset: 0; z-index: 2147483647; background: rgba(0,0,0,0.6); display: flex; align-items: center; justify-content: center; padding: 24px; }
+  .session-paused[hidden] { display: none; }
+  .session-paused-box { background: #fff; color: #1a1a1a; border-radius: 16px; padding: 24px; max-width: 340px; text-align: center; font-size: 16px; line-height: 1.5; }
+  .session-paused-box p { margin: 0 0 8px; }
 </style>
 </head>
 <body>
@@ -184,6 +188,15 @@
     </div>
   </main>
 
+  <!-- Shown once another prospect's demo has been activated (see
+       src/demoSession.js): the AI no longer answers as this business. -->
+  <div class="session-paused" id="session-paused" hidden>
+    <div class="session-paused-box">
+      <p><strong>This demo has ended</strong></p>
+      <p>Thanks for trying it! Reach out to Vox AI Works if you'd like to see it again.</p>
+    </div>
+  </div>
+
   <script>
     // Tracking beacon: fires once, on first real interaction, back to the GHL
     // inbound-webhook workflow that moves the pipeline to "AI Mockup Opened".
@@ -203,6 +216,24 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ contactId: "{{contactId}}", event: "demo_engaged" }),
       }).catch(() => {});
+    }
+
+    // Checks in every 30s (src/demoSession.js). Once another prospect has
+    // been activated, the AI answers as THEIR business, so stop this visitor
+    // instead of letting them talk to the wrong business.
+    const HEARTBEAT_URL = "{{heartbeatUrl}}";
+    if (HEARTBEAT_URL) {
+      const checkIn = () => {
+        if (document.visibilityState === "hidden") return;
+        fetch(HEARTBEAT_URL, { method: "POST", cache: "no-store" })
+          .then((r) => r.json())
+          .then((d) => {
+            if (d && d.active === false) document.getElementById("session-paused").hidden = false;
+          })
+          .catch(() => {});
+      };
+      setInterval(checkIn, 30000);
+      document.addEventListener("visibilitychange", checkIn);
     }
 
     document.querySelectorAll(".mode-btn").forEach((btn) => {

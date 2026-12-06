@@ -6,7 +6,7 @@ import { createContact, deleteContact } from "../src/ghlAdmin.js";
 // (bypassing GHL's "Send Mockup" pipeline-stage-drag trigger — that specific
 // link can only be exercised by actually dragging a card in the GHL UI, which
 // needs a browser; this test covers everything downstream of it: scraping,
-// LLM extraction, and knowledge base priming), waits for the pipeline to
+// LLM extraction, and saving the demo), waits for the pipeline to
 // actually finish, and verifies it got that far. Always deletes the test
 // contact afterward, success or failure.
 //
@@ -16,15 +16,14 @@ import { createContact, deleteContact } from "../src/ghlAdmin.js";
 // pipeline even starts, so checking for them proves nothing (confirmed live,
 // 2026-09-09: the first version of this script did exactly that and passed in
 // under half a second, faster than a real scrape could possibly finish).
-// Instead this polls GET /health, which server.js only updates via
-// markPrimed(contactId, ...) partway through the real pipeline run — a
-// genuine "this contact's pipeline actually executed" signal. Note /health
-// reflects a single shared value (see the shared-bot-concurrency limitation
-// in project memory) — a real prospect's demo loading at the exact same
-// moment as this scheduled run could theoretically overwrite it first, but
-// that's unlikely at a fixed early-morning schedule and would just cause a
-// (safe, non-destructive) false failure alert to investigate, not a missed
-// real failure.
+// Instead this polls GET /health's `lastBuilt`, which server.js only sets
+// once the real pipeline has saved the demo — a genuine "this contact's
+// pipeline actually executed" signal. It's a single shared value, so a real
+// prospect's demo finishing at the exact same moment could overwrite it first;
+// unlikely at a fixed early-morning schedule, and it would only cause a (safe)
+// false failure alert, not a missed real failure. The request sets
+// activate:false, so the test business is never loaded into the shared bot
+// and can't end a real prospect's demo (src/demoSession.js).
 //
 // Uses an @example.com email deliberately — those can't receive real mail
 // (confirmed in scripts/seedTestLead.js's own comment), so this never spams a
@@ -51,11 +50,11 @@ async function waitForPipeline(contactId) {
   const deadline = Date.now() + POLL_TIMEOUT_MS;
   while (Date.now() < deadline) {
     const health = await fetch(`${config.demoBaseUrl}/health`).then((r) => r.json());
-    if (health.primed?.contactId === contactId) return health.primed;
+    if (health.lastBuilt?.contactId === contactId) return health.lastBuilt;
     await sleep(POLL_INTERVAL_MS);
   }
   throw new Error(
-    `Timed out after ${POLL_TIMEOUT_MS / 1000}s waiting for /health to show this contact as primed — the pipeline likely failed partway through (scrape or LLM extraction). Check Render logs.`
+    `Timed out after ${POLL_TIMEOUT_MS / 1000}s waiting for /health to show this contact's demo as built — the pipeline likely failed partway through (scrape or LLM extraction). Check Render logs.`
   );
 }
 
@@ -86,6 +85,9 @@ async function main() {
         businessName: TEST_BUSINESS_NAME,
         websiteUrl: TEST_WEBSITE_URL,
         email,
+        // Build only: never load the test business into the shared bot, which
+        // would end a real prospect's active demo (src/demoSession.js).
+        activate: false,
       }),
     });
     if (res.status !== 202) {
@@ -94,7 +96,7 @@ async function main() {
 
     console.log("Waiting for the pipeline to actually run (scrape + LLM extraction)...");
     const primed = await waitForPipeline(contactId);
-    console.log(`Pipeline completed — primed for businessName="${primed.businessName}".`);
+    console.log(`Pipeline completed — built demo for businessName="${primed.businessName}".`);
     console.log("Smoke test PASSED.");
   } finally {
     if (contactId) {
