@@ -10,6 +10,10 @@ function required(name, value) {
 export const config = {
   port: Number(process.env.PORT || 3000),
   demoBaseUrl: (process.env.DEMO_BASE_URL || "").replace(/\/$/, ""),
+  // The shared demo line (rings the Demo Studio Voice AI agent). Shown as the
+  // big "Call" button on every demo page; the phone call is the main way
+  // prospects try the demo (Danny, 2026-12-05), the browser widgets are 2nd.
+  demoPhoneNumber: process.env.DEMO_PHONE_NUMBER || "+18776105117",
 
   ghl: {
     pitToken: required("GHL_PIT_TOKEN", process.env.GHL_PIT_TOKEN),

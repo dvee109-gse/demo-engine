@@ -24,6 +24,12 @@ function render(template, data) {
 // via saveDemoPageData(), and the page is rendered fresh on every request —
 // see server.js's GET /demos/:contactId route, which calls renderDemoPage().
 
+/** "+18776105117" -> "(877) 610-5117"; anything that isn't a US number is shown as-is. */
+function formatUsPhone(e164) {
+  const m = String(e164 || "").replace(/\D/g, "").match(/^1?(\d{3})(\d{3})(\d{4})$/);
+  return m ? `(${m[1]}) ${m[2]}-${m[3]}` : e164;
+}
+
 /** Pure template render — no I/O. Returns the HTML string for one contact's demo page. */
 export async function renderDemoPage(variables, { contactId, beaconUrl, heartbeatUrl }) {
   const template = await readFile(TEMPLATE_PATH, "utf8");
@@ -37,6 +43,8 @@ export async function renderDemoPage(variables, { contactId, beaconUrl, heartbea
     beaconUrl: beaconUrl || "",
     heartbeatUrl: heartbeatUrl || "",
     contactId,
+    phoneTel: config.demoPhoneNumber,
+    phoneDisplay: formatUsPhone(config.demoPhoneNumber),
   });
 }
 
