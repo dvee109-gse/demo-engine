@@ -17,6 +17,9 @@ app.use(express.json());
 // this, so it works even for build-only runs that don't activate).
 let lastBuilt = null;
 
+// Someone who types the bare demo domain lands on the main site instead of "Cannot GET /".
+app.get("/", (_req, res) => res.redirect(302, "https://voxaiworks.com"));
+
 app.get("/health", (_req, res) => res.json({ ok: true, lastBuilt, active: activeSnapshot() }));
 
 // Renders the demo page fresh on every request — see demoPageBuilder.js for why
